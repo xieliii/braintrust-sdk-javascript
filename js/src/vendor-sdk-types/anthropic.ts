@@ -196,13 +196,19 @@ export type AnthropicOutputContentBlock =
   | AnthropicThinkingContentBlock
   | { type: string };
 
-export interface AnthropicUsage {
-  service_tier?: string | null;
+export interface AnthropicTokenUsage {
   input_tokens: number;
   output_tokens: number;
   cache_read_input_tokens?: number;
   cache_creation_input_tokens?: number;
   cache_creation?: AnthropicCacheCreationUsage | null;
+}
+
+export interface AnthropicUsage extends AnthropicTokenUsage {
+  service_tier?: string | null;
+  iterations?: Array<
+    AnthropicTokenUsage & { type: string; model?: string | null }
+  > | null;
   output_tokens_details?: {
     thinking_tokens?: number;
     [key: string]: unknown;

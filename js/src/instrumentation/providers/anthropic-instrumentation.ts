@@ -41,18 +41,23 @@ import type {
   AnthropicSessionToolResultEvent,
   AnthropicSessionToolUseEvent,
   AnthropicStreamEvent,
+  AnthropicTokenUsage,
   AnthropicToolRunner,
   AnthropicToolRunnerParams,
   AnthropicToolRunnerTool,
   AnthropicUsage,
 } from "../../vendor-sdk-types/anthropic";
 import { registerAnthropicSessionStreamCollector } from "../../wrappers/anthropic-session-collector";
-import { finalizeAnthropicTokens } from "../../wrappers/anthropic-tokens-util";
+import {
+  finalizeAnthropicTokens,
+  toNumericMetrics,
+} from "../../wrappers/anthropic-tokens-util";
 import { isAutoInstrumentationSuppressed } from "../auto-instrumentation-suppression";
 import type { ChannelMessage } from "../core/tracing-types";
 import { anthropicChannels } from "./anthropic-interceptors";
 
 type AnthropicToolRunnerState = {
+  advisors: ReturnType<typeof advisorUsage>;
   aggregatedMetrics: Record<string, number>;
   finalized: boolean;
   firstTokenTime?: number;
@@ -166,6 +171,8 @@ class AnthropicInstrumentationConsumer {
         const metadata: Record<string, unknown> = serviceTierMetadata({
           served: message?.usage?.service_tier,
         });
+        const advisors = advisorUsage(message?.usage?.iterations);
+        if (advisors.length) metadata.advisor_usage = advisors;
         const metas = ["stop_reason", "stop_sequence"] as const;
         for (const m of metas) {
           if (message?.[m] !== undefined) {
@@ -247,6 +254,7 @@ class AnthropicInstrumentationConsumer {
         });
 
         const state = {
+          advisors: [],
           aggregatedMetrics: {},
           finalized: false,
           iterationCount: 0,
@@ -866,6 +874,76 @@ function safeAnthropicSessionLog(
   }
 }
 
+function addTokenUsage(
+  metrics: Record<string, number>,
+  usage: AnthropicTokenUsage,
+): void {
+  function add(target: string, value: unknown) {
+    if (typeof value === "number" && Number.isFinite(value)) {
+      metrics[target] = (metrics[target] ?? 0) + value;
+    }
+  }
+
+  add("prompt_tokens", usage.input_tokens);
+  add("completion_tokens", usage.output_tokens);
+  add("prompt_cached_tokens", usage.cache_read_input_tokens);
+  add("prompt_cache_creation_tokens", usage.cache_creation_input_tokens);
+
+  // The per-TTL breakdown represents the same writes as the aggregate.
+  // finalizeAnthropicTokens retains the aggregate if the breakdown is partial.
+  add(
+    "prompt_cache_creation_5m_tokens",
+    usage.cache_creation?.ephemeral_5m_input_tokens,
+  );
+  add(
+    "prompt_cache_creation_1h_tokens",
+    usage.cache_creation?.ephemeral_1h_input_tokens,
+  );
+}
+
+function advisorUsage(iterations: AnthropicUsage["iterations"]) {
+  if (!Array.isArray(iterations)) return [];
+  const advisors = [];
+  for (const iteration of iterations) {
+    if (iteration?.type !== "advisor_message") continue;
+    const counts: Record<string, number> = {};
+    addTokenUsage(counts, iteration);
+    if (Object.keys(counts).length === 0) continue;
+    advisors.push({
+      ...(typeof iteration.model === "string"
+        ? { model: iteration.model }
+        : {}),
+      ...toNumericMetrics(finalizeAnthropicTokens(counts)),
+    });
+  }
+  return advisors;
+}
+
+function addIterationUsage(
+  metrics: Record<string, number>,
+  iterations: AnthropicUsage["iterations"],
+) {
+  // Message iterations are already in the top-level counts. Compaction is extra.
+  if (Array.isArray(iterations)) {
+    for (const iteration of iterations) {
+      if (iteration?.type === "compaction") {
+        addTokenUsage(metrics, iteration);
+      }
+    }
+  }
+
+  // An advisor is billed at its own model's rates.
+  const advisors = advisorUsage(iterations);
+  for (const advisor of advisors) {
+    for (const [name, value] of Object.entries(advisor)) {
+      if (typeof value !== "number") continue;
+      const key = `advisor_${name}`;
+      metrics[key] = (metrics[key] ?? 0) + value;
+    }
+  }
+  return advisors;
+}
+
 /**
  * Parse metrics from Anthropic usage object.
  * Maps Anthropic's token names to Braintrust's standard names.
@@ -877,37 +955,14 @@ export function parseMetricsFromUsage(
     return {};
   }
 
+  const metrics = parseTopLevelMetrics(usage);
+  addIterationUsage(metrics, usage.iterations);
+  return metrics;
+}
+
+function parseTopLevelMetrics(usage: AnthropicUsage): Record<string, number> {
   const metrics: Record<string, number> = {};
-
-  function saveIfExistsTo(source: keyof AnthropicUsage, target: string) {
-    const value = usage![source];
-    if (value !== undefined && value !== null && typeof value === "number") {
-      metrics[target] = value;
-    }
-  }
-
-  saveIfExistsTo("input_tokens", "prompt_tokens");
-  saveIfExistsTo("output_tokens", "completion_tokens");
-  saveIfExistsTo("cache_read_input_tokens", "prompt_cached_tokens");
-  saveIfExistsTo("cache_creation_input_tokens", "prompt_cache_creation_tokens");
-
-  // The 5m and 1h cache-write tiers are billed at different rates, so surface
-  // the per-TTL breakdown whenever the response carries it. It is an
-  // alternative representation of `cache_creation_input_tokens` rather than
-  // additional tokens. `finalizeAnthropicTokens` retains the aggregate as a
-  // fallback if the breakdown is partial.
-  if (isObject(usage.cache_creation)) {
-    const cacheCreation = usage.cache_creation;
-    for (const [source, target] of [
-      ["ephemeral_5m_input_tokens", "prompt_cache_creation_5m_tokens"],
-      ["ephemeral_1h_input_tokens", "prompt_cache_creation_1h_tokens"],
-    ] as const) {
-      const value = cacheCreation[source];
-      if (typeof value === "number") {
-        metrics[target] = value;
-      }
-    }
-  }
+  addTokenUsage(metrics, usage);
 
   // Thinking tokens are already included in output_tokens.
   if (isObject(usage.output_tokens_details)) {
@@ -1129,7 +1184,10 @@ function recordAnthropicToolRunnerMessage(
   state.seenMessages.add(message as object);
   state.lastMessage = message;
 
-  const parsedMetrics = parseMetricsFromUsage(message.usage);
+  if (!message.usage) return;
+  const parsedMetrics = parseTopLevelMetrics(message.usage);
+  const advisors = addIterationUsage(parsedMetrics, message.usage.iterations);
+  for (const advisor of advisors) state.advisors.push(advisor);
   for (const [key, value] of Object.entries(parsedMetrics)) {
     if (typeof value === "number") {
       state.aggregatedMetrics[key] =
@@ -1194,6 +1252,7 @@ async function finalizeAnthropicToolRunner(
 
   const metadata: Record<string, unknown> = {
     anthropic_tool_runner_iterations: state.iterationCount,
+    ...(state.advisors.length ? { advisor_usage: state.advisors } : {}),
   };
   if (message?.stop_reason !== undefined) {
     metadata.stop_reason = message.stop_reason;
@@ -1408,29 +1467,30 @@ export function aggregateAnthropicStreamChunks(
   const fallbackTextDeltas: string[] = [];
   const contentBlocks: Record<number, AnthropicOutputContentBlock> = {};
   const contentBlockDeltas: Record<number, ContentBlockAccumulator> = {};
-  let metrics: Record<string, number> = {};
+  const metrics: Record<string, number> = {};
+  let iterations: AnthropicUsage["iterations"];
   let metadata: Record<string, unknown> = {};
   let role: string | undefined;
 
   for (const event of chunks) {
-    Object.assign(
-      metadata,
-      serviceTierMetadata({
-        served:
-          event.type === "message_start"
-            ? event.message?.usage?.service_tier
-            : event.type === "message_delta"
-              ? event.usage?.service_tier
-              : undefined,
-      }),
-    );
+    const usage =
+      event.type === "message_start"
+        ? event.message?.usage
+        : event.type === "message_delta"
+          ? event.usage
+          : undefined;
+    if (usage) {
+      Object.assign(
+        metadata,
+        serviceTierMetadata({ served: usage.service_tier }),
+      );
+      Object.assign(metrics, parseTopLevelMetrics(usage));
+      // Deltas can omit individual counts. Apply the cumulative iteration
+      // snapshot only after merging all top-level counts.
+      if (Array.isArray(usage.iterations)) iterations = usage.iterations;
+    }
     switch (event?.type) {
       case "message_start":
-        // Collect initial metrics from message
-        if (event.message?.usage) {
-          const initialMetrics = parseMetricsFromUsage(event.message.usage);
-          metrics = { ...metrics, ...initialMetrics };
-        }
         if (typeof event.message?.role === "string") {
           role = event.message.role;
         }
@@ -1493,11 +1553,6 @@ export function aggregateAnthropicStreamChunks(
         break;
 
       case "message_delta":
-        // Collect final usage stats and metadata
-        if (event.usage) {
-          const finalMetrics = parseMetricsFromUsage(event.usage);
-          metrics = { ...metrics, ...finalMetrics };
-        }
         if (event.delta) {
           // stop_reason, stop_sequence, etc.
           metadata = { ...metadata, ...event.delta };
@@ -1530,6 +1585,8 @@ export function aggregateAnthropicStreamChunks(
     }
   }
 
+  const advisors = addIterationUsage(metrics, iterations);
+  if (advisors.length) metadata.advisor_usage = advisors;
   const finalized = finalizeAnthropicTokens(metrics);
   // Filter out undefined values to match Record<string, number> type
   const filteredMetrics = Object.fromEntries(
